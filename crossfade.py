@@ -12,13 +12,14 @@ The process mirrors typical editing steps:
 from __future__ import annotations
 
 import argparse
-import audioop
 import dataclasses
-import math
 import pathlib
 import sys
-import wave
 from typing import Optional, Tuple
+
+import librosa
+import numpy as np
+import soundfile as sf
 
 TIME_GAP = 0.5
 
@@ -30,17 +31,12 @@ QUICK_FADE_SECONDS = TIME_GAP / 2
 
 @dataclasses.dataclass(frozen=True)
 class WavData:
-    frames: bytes
+    samples: np.ndarray
     nchannels: int
-    sampwidth: int
     framerate: int
     nframes: int
-    comptype: str
-    compname: str
-
-    @property
-    def frame_size(self) -> int:
-        return self.nchannels * self.sampwidth
+    subtype: str
+    format: str
 
     @property
     def duration_seconds(self) -> float:
@@ -59,86 +55,93 @@ class TransitionPlan:
 
 
 def read_wav(path: pathlib.Path) -> WavData:
-    with wave.open(str(path), "rb") as wav_file:
-        nchannels = wav_file.getnchannels()
-        sampwidth = wav_file.getsampwidth()
-        framerate = wav_file.getframerate()
-        nframes = wav_file.getnframes()
-        comptype = wav_file.getcomptype()
-        compname = wav_file.getcompname()
-        frames = wav_file.readframes(nframes)
+    info = sf.info(str(path))
+    if info.format != "WAV":
+        raise ValueError(f"Input file must be WAV: {path} ({info.format})")
+
+    samples, framerate = librosa.load(str(path), sr=None, mono=False)
+    samples = np.asarray(samples, dtype=np.float32)
+    if samples.ndim == 1:
+        samples = samples[np.newaxis, :]
+
+    nframes = samples.shape[1]
+    nchannels = samples.shape[0]
+
     return WavData(
-        frames=frames,
+        samples=samples,
         nchannels=nchannels,
-        sampwidth=sampwidth,
         framerate=framerate,
         nframes=nframes,
-        comptype=comptype,
-        compname=compname,
+        subtype=info.subtype,
+        format=info.format,
     )
 
 
-def write_wav(path: pathlib.Path, wav_data: WavData, frames: bytes) -> None:
-    with wave.open(str(path), "wb") as wav_file:
-        wav_file.setnchannels(wav_data.nchannels)
-        wav_file.setsampwidth(wav_data.sampwidth)
-        wav_file.setframerate(wav_data.framerate)
-        wav_file.setcomptype(wav_data.comptype, wav_data.compname)
-        wav_file.writeframes(frames)
+def write_wav(path: pathlib.Path, wav_data: WavData, samples: np.ndarray) -> None:
+    samples = np.asarray(samples, dtype=np.float32)
+    if samples.ndim == 1:
+        samples_to_write = samples
+    else:
+        samples_to_write = samples.T
+
+    samples_to_write = np.clip(samples_to_write, -1.0, 1.0)
+    sf.write(
+        str(path),
+        samples_to_write,
+        wav_data.framerate,
+        subtype=wav_data.subtype,
+        format=wav_data.format,
+    )
 
 
 def ensure_same_format(left: WavData, right: WavData) -> None:
-    if (
-        left.nchannels != right.nchannels
-        or left.sampwidth != right.sampwidth
-        or left.framerate != right.framerate
-        or left.comptype != right.comptype
-    ):
-        raise ValueError(
-            "Input WAV files must match in channels, sample width, frame rate, and compression."
-        )
+    if left.nchannels != right.nchannels or left.framerate != right.framerate:
+        raise ValueError("Input WAV files must match in channels and sample rate.")
+    if left.subtype != right.subtype:
+        raise ValueError("Input WAV files must match in sample subtype/bit depth.")
+    if left.format != right.format:
+        raise ValueError("Input WAV files must match in container format.")
 
 
 def find_non_silent_bounds(
-    frames: bytes,
-    wav_data: WavData,
+    samples: np.ndarray,
+    framerate: int,
     window_seconds: float,
     threshold_ratio: float,
 ) -> Tuple[Optional[int], Optional[int]]:
-    total_frames = wav_data.nframes
-    frame_size = wav_data.frame_size
-    window_frames = max(1, int(window_seconds * wav_data.framerate))
+    total_frames = samples.shape[1]
+    if total_frames == 0 or framerate == 0:
+        return None, None
 
-    rms_values = []
-    max_rms = 0
-    for start in range(0, total_frames, window_frames):
-        end = min(total_frames, start + window_frames)
-        chunk = frames[start * frame_size : end * frame_size]
-        rms = audioop.rms(chunk, wav_data.sampwidth) if chunk else 0
-        rms_values.append(rms)
-        if rms > max_rms:
-            max_rms = rms
+    window_frames = max(1, int(window_seconds * framerate))
+    mono = librosa.to_mono(samples)
 
-    if max_rms == 0:
+    remainder = len(mono) % window_frames
+    if remainder:
+        pad_width = window_frames - remainder
+        mono = np.pad(mono, (0, pad_width), mode="constant")
+
+    rms = librosa.feature.rms(
+        y=mono,
+        frame_length=window_frames,
+        hop_length=window_frames,
+        center=False,
+    )[0]
+
+    if rms.size == 0:
+        return None, None
+
+    max_rms = float(rms.max())
+    if max_rms == 0.0:
         return None, None
 
     threshold = max_rms * threshold_ratio
-
-    first_non_silent = None
-    for index, rms in enumerate(rms_values):
-        if rms >= threshold:
-            first_non_silent = index * window_frames
-            break
-
-    last_non_silent = None
-    for index in range(len(rms_values) - 1, -1, -1):
-        if rms_values[index] >= threshold:
-            last_non_silent = min(total_frames, (index + 1) * window_frames)
-            break
-
-    if first_non_silent is None or last_non_silent is None:
+    active_indices = np.where(rms >= threshold)[0]
+    if active_indices.size == 0:
         return None, None
 
+    first_non_silent = int(active_indices[0] * window_frames)
+    last_non_silent = int(min(total_frames, (active_indices[-1] + 1) * window_frames))
     return first_non_silent, last_non_silent
 
 
@@ -167,112 +170,70 @@ def compute_markers(
     return marker_end, marker_start, tail_silence, lead_silence
 
 
-def fade_in_gain(index: int, total_frames: int) -> float:
-    if total_frames <= 1:
-        return 1.0
-    return index / (total_frames - 1)
-
-
-def fade_out_gain(index: int, total_frames: int) -> float:
-    if total_frames <= 1:
-        return 0.0
-    return (total_frames - 1 - index) / (total_frames - 1)
-
-
-def apply_fade_in(
-    frames: bytes,
-    fade_frames: int,
-    sampwidth: int,
-    channels: int,
-) -> bytes:
+def apply_fade_in(samples: np.ndarray, fade_frames: int) -> np.ndarray:
     if fade_frames <= 0:
-        return frames
+        return samples
 
-    frame_size = sampwidth * channels
-    total_frames = len(frames) // frame_size
+    total_frames = samples.shape[1]
     fade_frames = min(fade_frames, total_frames)
+    ramp = np.linspace(0.0, 1.0, fade_frames, endpoint=True, dtype=samples.dtype)
 
-    output = bytearray()
-    for index in range(fade_frames):
-        gain = fade_in_gain(index, fade_frames)
-        frame = frames[index * frame_size : (index + 1) * frame_size]
-        output.extend(audioop.mul(frame, sampwidth, gain))
-
-    output.extend(frames[fade_frames * frame_size :])
-    return bytes(output)
+    output = samples.copy()
+    output[:, :fade_frames] *= ramp
+    return output
 
 
-def apply_fade_out(
-    frames: bytes,
-    fade_frames: int,
-    sampwidth: int,
-    channels: int,
-) -> bytes:
+def apply_fade_out(samples: np.ndarray, fade_frames: int) -> np.ndarray:
     if fade_frames <= 0:
-        return frames
+        return samples
 
-    frame_size = sampwidth * channels
-    total_frames = len(frames) // frame_size
+    total_frames = samples.shape[1]
     fade_frames = min(fade_frames, total_frames)
-    fade_start = (total_frames - fade_frames) * frame_size
+    ramp = np.linspace(1.0, 0.0, fade_frames, endpoint=True, dtype=samples.dtype)
 
-    output = bytearray(frames[:fade_start])
-    for index in range(fade_frames):
-        gain = fade_out_gain(index, fade_frames)
-        start = fade_start + index * frame_size
-        frame = frames[start : start + frame_size]
-        output.extend(audioop.mul(frame, sampwidth, gain))
-
-    return bytes(output)
+    output = samples.copy()
+    output[:, total_frames - fade_frames :] *= ramp
+    return output
 
 
 def mix_overlap(
-    clip1_tail: bytes,
-    clip2_head: bytes,
+    clip1_tail: np.ndarray,
+    clip2_head: np.ndarray,
     overlap_frames: int,
     fade_out_frames: int,
     fade_in_frames: int,
-    sampwidth: int,
-    channels: int,
-) -> bytes:
-    frame_size = sampwidth * channels
-    output = bytearray()
+) -> np.ndarray:
+    if overlap_frames <= 0:
+        return np.zeros_like(clip1_tail[:, :0])
+
     fade_out_start = max(0, overlap_frames - fade_out_frames)
+    gain1 = np.ones(overlap_frames, dtype=clip1_tail.dtype)
+    if fade_out_frames > 0:
+        gain1[fade_out_start:] = np.linspace(
+            1.0, 0.0, overlap_frames - fade_out_start, endpoint=True, dtype=clip1_tail.dtype
+        )
 
-    for index in range(overlap_frames):
-        frame1 = clip1_tail[index * frame_size : (index + 1) * frame_size]
-        frame2 = clip2_head[index * frame_size : (index + 1) * frame_size]
+    gain2 = np.ones(overlap_frames, dtype=clip2_head.dtype)
+    if fade_in_frames > 0:
+        gain2[:fade_in_frames] = np.linspace(
+            0.0, 1.0, fade_in_frames, endpoint=True, dtype=clip2_head.dtype
+        )
 
-        gain1 = 1.0
-        if fade_out_frames > 0 and index >= fade_out_start:
-            gain1 = fade_out_gain(index - fade_out_start, fade_out_frames)
-
-        gain2 = 1.0
-        if fade_in_frames > 0 and index < fade_in_frames:
-            gain2 = fade_in_gain(index, fade_in_frames)
-
-        if gain1 != 1.0:
-            frame1 = audioop.mul(frame1, sampwidth, gain1)
-        if gain2 != 1.0:
-            frame2 = audioop.mul(frame2, sampwidth, gain2)
-
-        output.extend(audioop.add(frame1, frame2, sampwidth))
-
-    return bytes(output)
+    tail = clip1_tail[:, :overlap_frames] * gain1
+    head = clip2_head[:, :overlap_frames] * gain2
+    mixed = np.clip(tail + head, -1.0, 1.0)
+    return mixed
 
 
 def stitch_clips(
-    clip1: bytes,
-    clip2: bytes,
+    clip1: np.ndarray,
+    clip2: np.ndarray,
     framerate: int,
-    sampwidth: int,
-    channels: int,
     tail_silence_frames: int,
     lead_silence_frames: int,
-) -> Tuple[bytes, TransitionPlan]:
-    frame_size = sampwidth * channels
-    clip1_frames = len(clip1) // frame_size
-    clip2_frames = len(clip2) // frame_size
+) -> Tuple[np.ndarray, TransitionPlan]:
+    clip1_frames = clip1.shape[1]
+    clip2_frames = clip2.shape[1]
 
     if clip1_frames == 0:
         return clip2, TransitionPlan("passthrough", 0, 0, 0, 0)
@@ -290,10 +251,10 @@ def stitch_clips(
         fade_in_frames = min(lead_silence_frames, overlap_frames)
 
         head_frames = clip1_frames - overlap_frames
-        clip1_head = clip1[: head_frames * frame_size]
-        clip1_tail = clip1[head_frames * frame_size :]
-        clip2_head = clip2[: overlap_frames * frame_size]
-        clip2_tail = clip2[overlap_frames * frame_size :]
+        clip1_head = clip1[:, :head_frames]
+        clip1_tail = clip1[:, head_frames:]
+        clip2_head = clip2[:, :overlap_frames]
+        clip2_tail = clip2[:, overlap_frames:]
 
         mixed = mix_overlap(
             clip1_tail,
@@ -301,10 +262,8 @@ def stitch_clips(
             overlap_frames,
             fade_out_frames,
             fade_in_frames,
-            sampwidth,
-            channels,
         )
-        output = clip1_head + mixed + clip2_tail
+        output = np.concatenate([clip1_head, mixed, clip2_tail], axis=1)
         plan = TransitionPlan(
             mode="crossfade",
             overlap_frames=overlap_frames,
@@ -315,11 +274,11 @@ def stitch_clips(
         return output, plan
 
     fade_frames = min(int(QUICK_FADE_SECONDS * framerate), clip1_frames, clip2_frames)
-    clip1_faded = apply_fade_out(clip1, fade_frames, sampwidth, channels)
-    clip2_faded = apply_fade_in(clip2, fade_frames, sampwidth, channels)
+    clip1_faded = apply_fade_out(clip1, fade_frames)
+    clip2_faded = apply_fade_in(clip2, fade_frames)
     gap_frames = int(TIME_GAP * framerate)
-    silence_gap = b"\x00" * (gap_frames * frame_size)
-    output = clip1_faded + silence_gap + clip2_faded
+    silence_gap = np.zeros((clip1.shape[0], gap_frames), dtype=clip1.dtype)
+    output = np.concatenate([clip1_faded, silence_gap, clip2_faded], axis=1)
     plan = TransitionPlan(
         mode="gap",
         overlap_frames=0,
@@ -377,14 +336,14 @@ def main() -> int:
         return 2
 
     from_bounds = find_non_silent_bounds(
-        wav_from.frames,
-        wav_from,
+        wav_from.samples,
+        wav_from.framerate,
         args.window_seconds,
         args.threshold_ratio,
     )
     to_bounds = find_non_silent_bounds(
-        wav_to.frames,
-        wav_to,
+        wav_to.samples,
+        wav_to.framerate,
         args.window_seconds,
         args.threshold_ratio,
     )
@@ -402,15 +361,13 @@ def main() -> int:
         last_non_silent=to_bounds[1],
     )
 
-    clip1 = wav_from.frames[: marker_end * wav_from.frame_size]
-    clip2 = wav_to.frames[marker_start * wav_to.frame_size :]
+    clip1 = wav_from.samples[:, :marker_end]
+    clip2 = wav_to.samples[:, marker_start:]
 
     stitched, plan = stitch_clips(
         clip1,
         clip2,
         wav_from.framerate,
-        wav_from.sampwidth,
-        wav_from.nchannels,
         tail_silence,
         lead_silence,
     )
